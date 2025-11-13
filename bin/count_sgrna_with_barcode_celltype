@@ -1,0 +1,228 @@
+#! /usr/bin/bash
+####################
+# countbarcode
+#     Description:
+#         Count the sgrna with barcode from paired-end fastq files
+####################
+function printusage {
+    echo "Usage: $0 [-h] -f input1.fq -r input2.fq -l library.txt -c celltypes.csv" 1>&2
+}
+
+function printhelp {
+    printusage
+    echo "" 1>&2
+    echo "Parameters:" 1>&2
+    echo "    h: print this help" 1>&2
+    echo "    f: forward fastq file (Read1 - contains sgRNA)" 1>&2
+    echo "    r: reverse fastq file (Read2 - contains cell-type barcode)" 1>&2
+    echo "    l: library file: guide <tab> gene" 1>&2
+    echo "    c: cell-type barcodes CSV: Celltype,Barcode" 1>&2
+    echo "    g: sgRNA start position (default: 12)" 1>&2
+    echo "    n: sgRNA length (default: 20)" 1>&2
+    echo "    b: cell-type barcode start position (default: 22)" 1>&2
+    echo "    m: cell-type barcode length (default: 8)" 1>&2
+    echo "    e: max mismatches for cell-type barcode (default: 1)" 1>&2
+    echo "" 1>&2
+    echo "Output:" 1>&2
+    echo "    Tab-delimited: sgRNA <tab> celltype <tab> count" 1>&2
+}
+
+# Default parameters
+GRNA_START=12
+GRNA_LENGTH=20
+CELLTYPE_BC_START=22
+CELLTYPE_BC_LENGTH=8
+MAX_MISMATCHES=1
+
+while getopts "hf:r:l:c:g:n:b:m:e:" opt; do
+  case ${opt} in
+    h)
+      printhelp; exit 0
+      ;;
+    f)
+      fqf=${OPTARG}
+      ;;
+    r)
+      fqr=${OPTARG}
+      ;;
+    l)
+      lib=${OPTARG}
+      ;;
+    c)
+      celltypes=${OPTARG}
+      ;;
+    g)
+      GRNA_START=${OPTARG}
+      ;;
+    n)
+      GRNA_LENGTH=${OPTARG}
+      ;;
+    b)
+      CELLTYPE_BC_START=${OPTARG}
+      ;;
+    m)
+      CELLTYPE_BC_LENGTH=${OPTARG}
+      ;;
+    e)
+      MAX_MISMATCHES=${OPTARG}
+      ;;
+    \?)
+      echo "Invalid option: -"${OPTARG}
+      printusage; exit 1
+      ;;
+  esac
+done
+
+
+# Check required parameters
+if [ -z "${fqf}" ] || [ -z "${fqr}" ] || [ -z "${lib}" ] || [ -z "${celltypes}" ]; then
+    echo "ERROR: Missing required parameters"
+    printusage
+    exit 1
+fi
+
+
+####################
+
+function extract_sequences {
+    # Extract sgRNA from R1 and cell-type barcode from R2
+    # Read FASTQ 4 lines at a time (header, seq, +, qual)
+    paste <(zcat -f "$1" | awk 'NR % 4 == 2') \
+          <(zcat -f "$2" | awk 'NR % 4 == 2') | \
+    awk -v gs=$GRNA_START -v gl=$GRNA_LENGTH \
+        -v bs=$CELLTYPE_BC_START -v bl=$CELLTYPE_BC_LENGTH '
+    {
+        # Extract sgRNA from read1 (column 1)
+        if (length($1) >= gs + gl) {
+            grna = substr($1, gs + 1, gl);
+        } else {
+            grna = "";
+        }
+        
+        # Extract cell-type barcode from read2 (column 2)
+        if (length($2) >= bs + bl) {
+            cellbc = substr($2, bs + 1, bl);
+        } else {
+            cellbc = "";
+        }
+        
+        # Output both if valid
+        if (grna != "" && cellbc != "") {
+            print grna "\t" cellbc;
+        }
+    }'
+}
+
+function match_celltype_barcode {
+    # Match observed barcodes to expected cell-type barcodes
+    # Inputs: 
+    #   $1 = celltype CSV file
+    #   $2 = max mismatches
+    #   stdin = grna <tab> observed_barcode
+    
+    awk -F'\t' -v cellfile="$1" -v maxmm="$2" '
+    BEGIN {
+        # Load cell-type barcodes
+        while ((getline < cellfile) > 0) {
+            if (NR == 1) continue;  # Skip header
+            split($0, arr, ",");
+            celltype = arr[1];
+            gsub(/^[ \t]+|[ \t]+$/, "", celltype);  # Trim
+            barcode = arr[2];
+            gsub(/^[ \t]+|[ \t]+$/, "", barcode);   # Trim
+            gsub(/\r/, "", barcode);                 # Remove carriage return
+            expected[celltype] = toupper(barcode);
+        }
+        close(cellfile);
+    }
+    {
+        grna = $1;
+        obs_bc = toupper($2);
+        
+        # Find best matching cell-type
+        best_celltype = "";
+        best_distance = 999;
+        
+        for (ct in expected) {
+            exp_bc = expected[ct];
+            
+            # Calculate Hamming distance
+            if (length(obs_bc) == length(exp_bc)) {
+                dist = 0;
+                for (i = 1; i <= length(obs_bc); i++) {
+                    if (substr(obs_bc, i, 1) != substr(exp_bc, i, 1)) {
+                        dist++;
+                    }
+                }
+                
+                # Update best match
+                if (dist <= maxmm && dist < best_distance) {
+                    best_celltype = ct;
+                    best_distance = dist;
+                }
+            }
+        }
+        
+        # Output if matched
+        if (best_celltype != "") {
+            print grna "\t" best_celltype;
+        }
+    }'
+}
+
+function count_grna_celltype {
+    # Count occurrences of each sgRNA-celltype combination
+    awk -F'\t' '
+    {
+        key = $1 "\t" $2;
+        counts[key]++;
+    }
+    END {
+        for (k in counts) {
+            print k "\t" counts[k];
+        }
+    }'
+}
+
+function map_to_lib {
+    # Map sgRNAs to genes using library
+    # Also validates sgRNAs exist in library
+    awk -F'\t' -v libfile="$1" '
+    BEGIN {
+        # Load library
+        while ((getline < libfile) > 0) {
+            if ($0 ~ /^#/) continue;  # Skip comments
+            if (NF >= 2) {
+                grna = $1;
+                gene = $2;
+                lib[grna] = gene;
+            }
+        }
+        close(libfile);
+    }
+    {
+        grna = $1;
+        celltype = $2;
+        count = $3;
+        
+        # Check if sgRNA in library
+        if (grna in lib) {
+            gene = lib[grna];
+            print gene "\t" grna "\t" celltype "\t" count;
+        }
+    }' "$1"
+}
+
+####################
+# Main Pipeline
+####################
+
+echo -e "gene\tsgRNA\tcelltype\tcount"
+
+extract_sequences "${fqf}" "${fqr}" | \
+    match_celltype_barcode "${celltypes}" "${MAX_MISMATCHES}" | \
+    count_grna_celltype | \
+    map_to_lib "${lib}" | \
+    sort -k1,1 -k2,2 -k3,3
+
+####################
